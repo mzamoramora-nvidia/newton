@@ -15,7 +15,7 @@ from ...sim.articulation import (
 from ...sim.contacts import GENERATION_SENTINEL
 from ..featherstone.kernels import jcalc_motion
 from ..solver import contact_friction_mode
-from .friction import contact_tangent_basis
+from .friction import contact_friction_weight, contact_tangent_basis
 from .friction_patches import (
     WARP_DETERMINISM_OFF,
     FrictionPatches,
@@ -6403,6 +6403,7 @@ def _transport_warmstart_contact(
     row_type: wp.array2d[int],
     row_parent: wp.array2d[int],
     row_mu: wp.array2d[float],
+    weight: float,
     impulses: wp.array2d[float],
 ):
     """Rotate a carried tangent impulse into the current tangent frame and clamp it to the current cone.
@@ -6430,7 +6431,7 @@ def _transport_warmstart_contact(
     tangent_world = impulses[world, slot + 1] * old_t0 + impulses[world, slot + 2] * old_t1
     tangent = wp.vec2(wp.dot(tangent_world, new_t0), wp.dot(tangent_world, new_t1))
     magnitude = wp.length(tangent)
-    radius = wp.max(row_mu[world, slot + 1] * normal_impulse, 0.0)
+    radius = wp.max(row_mu[world, slot + 1] * weight * normal_impulse, 0.0)
     if not wp.isfinite(magnitude) or radius <= 0.0:
         tangent = wp.vec2(0.0)
     elif magnitude > radius:
@@ -6507,6 +6508,8 @@ def gather_contact_warmstart(
     row_parent: wp.array2d[int],
     contact_normal: wp.array[wp.vec3],
     previous_normal: wp.array[wp.vec3],
+    contact_stiffness: wp.array[float],
+    contact_friction: wp.array[float],
     row_mu: wp.array2d[float],
     decay: float,
     dt: float,
@@ -6590,6 +6593,7 @@ def gather_contact_warmstart(
         row_type,
         row_parent,
         row_mu,
+        contact_friction_weight(c, contact_stiffness, contact_friction),
         impulses,
     )
 

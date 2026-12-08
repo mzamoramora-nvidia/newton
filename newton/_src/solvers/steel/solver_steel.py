@@ -2548,7 +2548,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 start cold. Carried impulses are scaled by the
                 ratio of the step to the previous one, including under graph replay; tangent
                 impulses are rotated into the current tangent frame and clamped to the
-                current friction cone; other rows start cold.
+                current friction cone, including per-contact friction weights with ``contact_compliance``.
+                Other rows start cold.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
@@ -2667,9 +2668,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 friction); contacts with zero stiffness stay rigid. A compliant row's force is
                 ``max(0, -k phi_next - c u_next)``, solved with the residual
                 ``u + k phi / (dt k + c) + lambda / (dt (dt k + c))`` in every sweep; the
-                damping term is dropped while the gap is open. Requires point friction
-                (``None`` or ``0`` for ``friction_anchor_beta``; ``None`` warns), positive
-                ``iterations``, no warm start, no velocity-only iterations, no contact
+                damping term is dropped while the gap is open. A positive ``friction_anchor_beta`` enables
+                persistent patches among contacts with matching friction weights. The default uses point
+                friction (set the gain to zero explicitly to silence the warning). Requires positive
+                ``iterations``, no velocity-only iterations, no contact
                 regularization, no shared anchors and zero shape restitution. With
                 ``solve_mode="colored"`` the colored sweep solves the compliant rows, without
                 contact torsion; ``"propagation"`` with ``solve_mode="serial"`` rejects it. The contacts must carry the
@@ -2835,7 +2837,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 {
                     "iterations": int(iterations),
                     "velocity_iterations": int(velocity_iterations),
-                    "contact_warmstart": bool(contact_warmstart),
                     "contact_regularization": float(contact_regularization),
                     "contact_shared_anchor": bool(contact_shared_anchor),
                     "contact_friction_shared_anchor": bool(contact_friction_shared_anchor),
@@ -2853,9 +2854,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             if contact_compliance:
                 friction_anchor_beta = 0.0
                 warnings.warn(
-                    "The contact_compliance material law uses point friction; it does not support "
-                    "persistent friction patches. Set friction_anchor_beta=0 to select point friction "
-                    "without this warning.",
+                    "The contact_compliance material law defaults to point friction. Set friction_anchor_beta=0 "
+                    "to select it explicitly, or a positive gain to enable persistent friction patches.",
                     NewtonWarning,
                     stacklevel=2,
                 )
@@ -2871,8 +2871,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             else:
                 friction_anchor_beta = 0.2
-        elif contact_compliance and float(friction_anchor_beta) > 0.0:
-            raise ValueError("contact_compliance is not validated with friction_anchor_beta > 0")
         elif friction_mode != "fixed_normal" and float(friction_anchor_beta) > 0.0:
             raise ValueError(
                 f"Friction patches require friction_mode='fixed_normal', got {friction_mode!r}; "
@@ -7762,9 +7760,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         Returns:
             ``state_out``.
         """
-        if self._contact_compliance:
-            # Reject unsupported state before any stage can launch work.
-            _contact_compliance.validate_step(self)
         self.validate_observables(observables, contacts)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(
@@ -8116,6 +8111,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                             mu,
                             impulses,
                             dt,
+                            self._contact_compliance,
+                            self._body_to_joint,
+                            model.joint_parent,
+                            model.joint_type,
+                            model.joint_X_p,
+                            model.joint_q_start,
+                            model.joint_qd_start,
+                            model.joint_axis,
+                            model.joint_dof_dim,
+                            state_out.joint_q,
+                            self._v_out,
+                            self._kinematic_joint_mask,
+                            self._dynamics_joint_active,
                         ],
                         device=model.device,
                     )
@@ -10215,6 +10223,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 row_parent,
                 contacts.rigid_contact_normal,
                 self._ws_prev_contact_normal,
+                contacts.rigid_contact_stiffness if self._contact_compliance else None,
+                contacts.rigid_contact_friction if self._contact_compliance else None,
                 row_mu,
                 self._contact_warmstart_decay,
                 dt,
@@ -10462,7 +10472,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         latched into :attr:`constraint_overflow`.
         """
         if self._contact_compliance:
-            _contact_compliance.start_step(self, contacts, dt)
+            _contact_compliance.start_step(contacts, dt)
             _contact_compliance.begin_rows(self)
         model = self.model
         max_constraints = self._articulation_constraint_max
@@ -10867,6 +10877,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     contacts,
                     # The solver's buffer: notified edits reach eager and captured steps alike.
                     shape_material_mu=self._shape_mu,
+                    contact_compliance=self._contact_compliance,
                     contact_gap_limit=self._contact_gap_limit,
                     friction_gap_limit=self._friction_gap,
                     frozen_bodies=frozen_bodies,
